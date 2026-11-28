@@ -13,6 +13,8 @@ from sqlalchemy.exc import IntegrityError
 from cryptography.hazmat.primitives.serialization import pkcs12, Encoding, PublicFormat
 from cryptography.hazmat.primitives.asymmetric import rsa
 from .db import get_db
+from .erp_connections import router as erp_connections_router
+from .erp_models import ERPCompany, ERPConnection, ERPDocumentScope, ERPKeyScope
 from .models import User, Company, Membership, LoginSession, LoginAttempt, ApiKey, Document, Audit, now
 from .security import require_user, require_admin, company_access, allowed_companies, audit, digest, passwords, DUMMY_HASH, seal, unseal, cipher
 from .schemas import Login, CompanyInput, UserInput, KeyInput, SmtpInput, FiscalSecrets, InvoiceInput
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_URL = os.environ.get('SFE_PUBLIC_URL', 'http://192.100.101.24').rstrip('/')
 app = FastAPI(title='SFe-Flow · Recepción y administración', version='3.0.0', docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=ROOT/'static'), name='static')
+app.include_router(erp_connections_router)
 templates = Jinja2Templates(directory=ROOT/'templates')
 
 @app.middleware('http')
@@ -153,13 +156,13 @@ def csc(company_id:str,data:FiscalSecrets,user=Depends(require_admin),db=Depends
 @app.get('/api/users')
 def users(user=Depends(require_admin),db=Depends(get_db)):
     return [{'id':u.id,'name':u.name,'email':u.email,'role':u.role,'active':u.active,
-             'company_ids':list(db.scalars(select(Membership.company_id).where(Membership.user_id==u.id)))}
+             'company_ids':[] if u.role=='admin' else list(db.scalars(select(Membership.company_id).where(Membership.user_id==u.id)))}
             for u in db.scalars(select(User).order_by(User.name))]
 
 def save_user(db,data,u,actor):
     if u.id==actor.id and (not data.active or data.role!='admin'):
         raise HTTPException(409,'No podés desactivar o quitar el rol administrador de tu propia cuenta.')
-    companies=set(data.company_ids)
+    companies=set() if data.role=='admin' else set(data.company_ids)
     existing=set(db.scalars(select(Company.id).where(Company.id.in_(companies)))) if companies else set()
     if companies!=existing: raise HTTPException(422,'Hay empresas inexistentes.')
     if not u.id and not data.password: raise HTTPException(422,'La contraseña es obligatoria.')
@@ -188,8 +191,18 @@ def user_update(user_id:str,data:UserInput,user=Depends(require_admin),db=Depend
 
 @app.get('/api/keys')
 def keys(user=Depends(require_admin),db=Depends(get_db)):
-    return [{'id':k.id,'company_id':k.company_id,'name':k.name,'prefix':k.prefix,'active':k.active,'created_at':k.created_at}
-            for k in db.scalars(select(ApiKey).order_by(ApiKey.created_at.desc()))]
+    rows = db.execute(
+        select(ApiKey, ERPConnection).outerjoin(ERPKeyScope, ERPKeyScope.key_id == ApiKey.id)
+        .outerjoin(ERPCompany, ERPCompany.id == ERPKeyScope.link_id)
+        .outerjoin(ERPConnection, ERPConnection.id == ERPCompany.connection_id)
+        .order_by(ApiKey.created_at.desc())
+    )
+    return [{'id': key.id, 'company_id': key.company_id, 'name': key.name, 'prefix': key.prefix,
+             'active': key.active, 'created_at': key.created_at,
+             'connection_name': connection.name if connection else None,
+             'connection_paused': not connection.active if connection else False}
+            for key, connection in rows]
+
 
 @app.post('/api/keys',status_code=201)
 def key_create(data:KeyInput,user=Depends(require_admin),db=Depends(get_db)):
@@ -207,11 +220,18 @@ def key_revoke(key_id:str,user=Depends(require_admin),db=Depends(get_db)):
     key.active=False; audit(db,user.email,'KEY_REVOKE',key.id); db.commit()
     return {'status':'revoked'}
 
-def erp_company(authorization:str=Header(default=''),db=Depends(get_db)):
+def erp_company(request:Request, authorization:str=Header(default=''),db=Depends(get_db)):
     if not authorization.startswith('Bearer '): raise HTTPException(401,'Se requiere Bearer API key.')
     key=db.scalar(select(ApiKey).where(ApiKey.token_hash==digest(authorization[7:]),ApiKey.active.is_(True)))
     company=db.get(Company,key.company_id) if key else None
     if not company or not company.active: raise HTTPException(401,'Credencial inválida o empresa inactiva.')
+    scope = db.get(ERPKeyScope, key.id)
+    if scope:
+        link = db.get(ERPCompany, scope.link_id)
+        connection = db.get(ERPConnection, link.connection_id) if link else None
+        if not connection or not connection.active or link.company_id != company.id:
+            raise HTTPException(401, 'Conexión ERP desactivada.')
+        request.state.erp_connection_id = connection.id
     return company
 
 def doc_public(d):
@@ -220,10 +240,13 @@ def doc_public(d):
             'sent_to_sifen':False,'cdc':None}
 
 @app.post('/api/v1/erp/facturas/emitir',status_code=202)
-def receive_invoice(data:InvoiceInput,ruc_emisor:str=Query(...),ambiente:str='HOMOLOGACION',
+def receive_invoice(data:InvoiceInput,request:Request,ruc_emisor:str=Query(...),ambiente:str='HOMOLOGACION',
                     idempotency_key:str=Header(alias='Idempotency-Key',min_length=8,max_length=128),
                     company=Depends(erp_company),db=Depends(get_db)):
     if ruc_emisor.strip()!=company.ruc: raise HTTPException(403,'La clave no corresponde al RUC emisor.')
+    origin_connection = getattr(request.state, 'erp_connection_id', None)
+    if origin_connection:
+        idempotency_key = 'erp:' + digest(origin_connection + ':' + idempotency_key)
     if ambiente!='HOMOLOGACION': raise HTTPException(409,'Producción no habilitada. Esta versión solo recibe documentos para preparación.')
     if not company.settings.get('timbrado'): raise HTTPException(422,'Configurá el timbrado de la empresa antes de recibir documentos.')
     body=data.model_dump(mode='json')
@@ -240,7 +263,11 @@ def receive_invoice(data:InvoiceInput,ruc_emisor:str=Query(...),ambiente:str='HO
                  amount=amount,payload=body,company_snapshot={'ruc':company.ruc,'dv':company.dv,'name':company.name,**company.settings})
     db.add(doc)
     try:
-        db.flush(); audit(db,'ERP:'+company.ruc,'DOCUMENT_RECEIVED',doc.id); db.commit()
+        db.flush()
+        if origin_connection:
+            db.add(ERPDocumentScope(document_id=doc.id, connection_id=origin_connection))
+        audit(db,'ERP:'+company.ruc,'DOCUMENT_RECEIVED',doc.id)
+        db.commit()
     except IntegrityError:
         db.rollback()
         existing=db.scalar(select(Document).where(Document.company_id==company.id,Document.idempotency_key==idempotency_key))
@@ -250,9 +277,14 @@ def receive_invoice(data:InvoiceInput,ruc_emisor:str=Query(...),ambiente:str='HO
     return {**doc_public(doc),'replayed':False,'detail':'Recibido y almacenado. Pendiente de validación; no enviado a SIFEN.'}
 
 @app.get('/api/v1/erp/documentos/{document_id}')
-def erp_status(document_id:str,company=Depends(erp_company),db=Depends(get_db)):
+def erp_status(document_id:str,request:Request,company=Depends(erp_company),db=Depends(get_db)):
     doc=db.get(Document,document_id)
     if not doc or doc.company_id!=company.id: raise HTTPException(404,'Documento no encontrado.')
+    origin_connection = getattr(request.state, 'erp_connection_id', None)
+    if origin_connection:
+        owner = db.get(ERPDocumentScope, doc.id)
+        if not owner or owner.connection_id != origin_connection:
+            raise HTTPException(404,'Documento no encontrado.')
     return doc_public(doc)
 
 @app.get('/api/documents')
