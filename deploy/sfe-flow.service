@@ -1,0 +1,27 @@
+# SFe-Flow application v3
+[Unit]
+Description=SFe-Flow PostgreSQL application
+After=network.target postgresql@18-main.service
+Requires=postgresql@18-main.service
+
+[Service]
+User=sfeflow
+Group=sfeflow
+WorkingDirectory=/opt/sfe-flow/current
+EnvironmentFile=/etc/sfe-flow/database.env
+EnvironmentFile=/etc/sfe-flow/app.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=America/Asuncion
+ExecStart=/opt/sfe-flow/current/.venv/bin/python -m uvicorn sfe.app:app --host 127.0.0.1 --port 8092 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=4
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sfe-flow
+
+[Install]
+WantedBy=multi-user.target

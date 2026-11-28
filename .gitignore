@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+*.env
+*.sqlite*
+*.pfx
+*.p12
+*.pem
+*.key
+*.dump
+backups/
+.DS_Store
